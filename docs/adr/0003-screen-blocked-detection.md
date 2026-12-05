@@ -23,7 +23,11 @@ apply a small, strict rule set for visible permission, question, and plan
 approval UIs. A hit reports `blocked` with `--message`; a miss, a failed read,
 or an older Herdr reports `idle`. Hook-reported `blocked` and `working` are
 never read against the screen and never downgraded. There is no polling.
-Chinese rules are best-effort because the 2.181.0 TUI is English.
+The rules read the live bottom 40 lines and require the option rows to be the
+last thing on the pane — at most three lines of status bar after them — and no
+prompt box below them, so a reply that quotes a dialog is not evidence. The
+sign-in gate is held to the same anchor. Chinese rules are best-effort because the
+2.183.0 TUI is English.
 
 ## Considered options
 
@@ -43,5 +47,7 @@ Chinese rules are best-effort because the 2.181.0 TUI is English.
   block; a TUI copy change is a one-file diff in `plugin/hooks/detect.ts`.
 - `pane read --source detection` needs Herdr 0.9.5+. The first failure disables
   screen checks for the process.
-- `turnActive` is tracked so an `AskUserQuestion` answered outside a turn
-  returns to `idle` instead of `working`.
+- `busy` (called `turnActive` then) is tracked so an `AskUserQuestion`
+  answered outside a turn returns to `idle` instead of `working`.
+- The hit is a fact, not a one-shot override: it is cleared by the next read
+  that misses, the next turn, or a prompt a hook reports (ADR 0009).

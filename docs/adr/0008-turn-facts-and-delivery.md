@@ -33,30 +33,45 @@ The cause is structural, not a single bad event:
 
 ## Decision
 
-The pane state is a function of two facts, never of the event stream:
+The pane state is a function of the facts, never of the event stream:
 
 - `busy` — a turn is running. Set by `classic.UserPromptSubmit` and
-  `turn.start`; cleared by `classic.Stop` / `StopFailure` and
-  `turn.complete`. **A tool settling never ends a turn.**
+  `turn.start`; cleared by `classic.Stop` / `StopFailure` and by
+  `turn.complete` once that turn's `turn.start` was seen. **A tool settling
+  never ends a turn.**
 - `waiting` — the decisions a person still owes, keyed by the
   `tool_use_id` of the call that waits, or by tool name for a question or a
   notice that names no call. Added by `tool.check → ask`, `AskUserQuestion`'s
-  `tool.call` and the pre-wait notification; removed by that call's
-  `classic.PostToolUse` / `PostToolUseFailure` / `tool.call` end,
-  `classic.PermissionDenied` — its own call only, never the whole set — or
-  the turn's `Stop`.
+  `tool.call` and the pre-wait notification, each carrying the subagent that
+  asked; removed by that call's `classic.PostToolUse` / `PostToolUseFailure`
+  / `tool.call` end, `classic.PermissionDenied` — its own call only, and a
+  by-name entry only for the same session — the subagent's own `Stop`, or the
+  main turn's `Stop`.
 
-`state = waiting.size ? blocked : busy ? working : idle`. `idle` is only
-produced by an explicit turn end (`Stop`, `turn.complete`, `session.start`), so
-a missed event leaves the pane `working` (safe) and never `idle` (a false
-"ready for work" claim). The turn-end prose question of 0007 is a `blocked`
-fact cleared by the next `UserPromptSubmit`; `Stop` carries the same reply as
+Two more facts ride on top, both added after this ADR: `awaitingReply`, the
+turn that ended on a reply asking a question (set from the turn's own
+`turn.complete` or by `Stop`'s `last_assistant_message` — a plain answer
+clears it — and cleared by the next `UserPromptSubmit` / `turn.start`), and `screenHit`, the dialog the last idle read found (0009).
+
+`blocked` when a person still owes a decision — the first `waiting` entry, a
+sign-in gate from `screenHit`, the unspent prose question, then any other
+`screenHit` — otherwise `working` while `busy`, `idle` when not. `busy` is
+cleared only by a turn end (`Stop` / `StopFailure`, `turn.complete` once that
+turn's `turn.start` was seen, or `session.end`), so a missed turn event leaves
+the pane `working` (safe) and never `idle` (a false "ready for work" claim) —
+as long as a late sample does not land after the next turn's `turn.start`, and
+provided the turn set `busy` at all, which needs the prompt witness or a
+sampled `turn.start`. Outside a turn a settle does report `idle`, and that is
+the intended "nothing is running" answer. The turn-end prose question of 0007
+is a `blocked` fact cleared by the next `UserPromptSubmit` / `turn.start`;
+`Stop` carries the same reply as
 `turn.complete`'s `answer` in `last_assistant_message`, so it survives that
 event being sampled away. When several waits are open the first one inserted
 supplies the pane text.
 
 Delivery is at-least-once: a report that herdr does not accept (non-zero exit
-or throw) gets three attempts, 400 ms apart and doubling; if all three fail the
+or throw) gets three attempts, waiting 400 ms then 800 ms; a newer report ends the
+retries early; if all three fail the
 report is marked unconfirmed, so the next event sends it again. Re-sending is
 safe because herdr keeps the highest `--seq`. Dedupe compares the state **and**
 the message — the second block may say something the first did not — so a
@@ -71,7 +86,8 @@ fire-and-forget: the retries run detached, so a hook never waits on herdr.
 - **Report every event without dedupe**: 50 spawns per turn, against the point
   of the Mod.
 - **Give up on `turn.*` entirely**: `Stop` is not verified on every TUI path
-  yet, so `turn.complete` stays as a second idle witness.
+  yet, so `turn.complete` stays as a second idle witness for a turn it can
+  see — one that is running and whose `turn.start` arrived.
 
 ## Consequences
 

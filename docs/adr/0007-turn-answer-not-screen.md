@@ -2,8 +2,10 @@
 
 ## Status
 
-Accepted. Supersedes ADR 0006's screen rule. ADR 0003's idle-time dialog
-fallback remains.
+Accepted. Supersedes ADR 0006's screen rule. Amended by
+[0009](0009-turn-end-reads-for-dialogs.md), which reads the pane once at the
+turn end for dialogs; the prose verdict still comes from the reply text. ADR
+0003's idle-time dialog fallback remains.
 
 ## Context
 
@@ -22,8 +24,9 @@ visible assistant text, and `reason` says why the turn ended.
 At `turn.complete`, judge the prose question from `e.answer` alone. Only
 `reason === 'answer'` can block; `aborted`, `refusal` and `error` report
 idle. Take the last three non-empty lines of `answer` and apply the same ask
-vocabulary and trailing question mark rule. Do not read the pane at turn end,
-and remove the 300 ms wait and the retry read.
+vocabulary and trailing question mark rule. Do not read the pane at turn end for
+prose, and remove the 300 ms wait and the retry read. (Amended by 0009: the
+turn end now reads the pane once, for dialogs only.)
 
 The idle-time snapshot stays for visible dialogs only: permission, question,
 plan and workflow UIs. Prose on the pane is never a blocker.
@@ -39,7 +42,8 @@ plan and workflow UIs. Prose on the pane is never a blocker.
 
 - Pane chrome, task rows, terminal width and TUI copy no longer affect the
   prose verdict.
-- A turn end costs no pane read and no wait.
+- A turn end costs no pane read and no wait for the prose verdict.
+  (`classic.Stop` reads the pane once for dialogs; 0009.)
 - An older engine that leaves `answer` empty reports idle, never a false
   block.
 - The word list tracks the reply's markdown text now; it stays one file.

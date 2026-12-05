@@ -71,4 +71,6 @@ wait.
 - 2.183 is the minimum CodeBuddy for pre-answer PTC reporting. On 2.182 and
   older a PTC wait stays `working`; the poll is gone.
 - A prompt dismissed inside a REPL cell that keeps running stays `blocked`
-  until that cell's `tool.call` settles, whose `toolDone` reports again.
+  until the turn's `Stop` clears the waits. The cell's settle names the REPL
+  call, not the question, so a by-name clear only fires when a `PostToolUse`
+  for that tool arrives.

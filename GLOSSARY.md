@@ -33,13 +33,17 @@ _Avoid_: screen detection, text detection
 _Avoid_: real state, event state
 
 **Turn fact（轮次事实）**:
-维护面板状态用的两个事实：这一轮是否在跑（`busy`），以及有没有还在等人的决定（`waiting`）。状态是它们的函数，不是事件流的流水账。
+维护面板状态用的四个事实：这一轮是否在跑（`busy`）、有没有还在等人的决定（`waiting`）、轮末的回复是不是在提问（`awaitingReply`）、上一次读屏看到的是不是阻塞界面（`screenHit`）。状态是它们的函数，不是事件流的流水账。
 _Avoid_: current state, turn flag
 
 **Witness（见证）**:
-能翻动一个事实的事件。只有保证每次都会发生的事件才算见证（`classic.UserPromptSubmit`、`classic.Stop`）；采样得到的事件（`turn.start`、`turn.complete`）只能作备份。
+能翻动一个事实的事件。只有保证每次都会发生的事件才算见证（`classic.UserPromptSubmit`、`classic.Stop`、`classic.StopFailure`）；采样得到的事件（`turn.start`、`turn.complete`）只能作备份。引擎自己起的轮次没有 `UserPromptSubmit`，它的轮首见证只有采样来的 `turn.start`。
 _Avoid_: signal, trigger, source
 
 **Wait（等待项）**:
-一条还欠着人的决定，按发起它的工具调用（`tool_use_id`）记着，值就是面板上显示的那句话。由该调用结算、权限被拒或轮末清除。
+一条还欠着人的决定，值就是面板上显示的那句话，并记着发起它的子 agent。有 `tool_use_id` 的按 id 记；没有 id 的提问与通知只能按工具名记（`question:<工具名>`、`notice:<工具名>`），同名工具的这类等待共用一条，且只认同一个 agent 的结算。由该调用结算、权限被拒或轮末清除。
 _Avoid_: pending, blocker, queue entry
+
+**Screen hit（读屏结论）**:
+上一次 idle 读屏看到的阻塞界面与那句文案。它和 hook 报的等待一样进状态函数，是事实而非一次性的上报：下一次读屏不命中、新一轮开始、或 hook 报来一个等待时清除。登录门槛排在文字提问之前。
+_Avoid_: screen block, detection result

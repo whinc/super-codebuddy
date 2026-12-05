@@ -42,7 +42,7 @@ read empty. Only `turn.complete` waits and retries; `session.start` and
 - **An engine signal**: `turn.complete` carries no reply text, and the screen
   is what the person is actually deciding on.
 - **Every turn ends blocked**: no; a summary must stay `idle`
-  (`test/fixtures/prose-done.txt`).
+  (`test.js`, the plain-reply case; the fixture named here was folded into it).
 
 ## Consequences
 
