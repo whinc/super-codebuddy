@@ -66,6 +66,12 @@ const LOGIN_CANCEL = /(?:press\s+esc|按\s*esc)/i;
 /** How many closing lines of the reply count as its sign-off. */
 const CLOSING_LINES = 3;
 
+/** How many non-empty lines may follow a dialog's options: only the status bar. */
+const TAIL_LINES = 3;
+
+/** The prompt box: its presence means the dialog above it is transcript. */
+const PROMPT_AREA = /^\s*[>❯](\s|$)|--\s*INSERT\s*--|↵\s*send/i;
+
 /** A sign-off that asks the person to answer or decide. */
 const PROSE_ASK =
   /(?:回复|请确认|确认后|选一个|选哪|要不要|是否(?:继续|需要|可行)|需要我|你定|等你(?:确认|回复|决定)|逐条改|告诉我|回\s*[「“"'《])|(?:\breply with\b|\blet me know\b|\btell me\b|\bwhich one\b|\bwould you like\b|\bshould i\b|\bdo you want\b|\bconfirm\b|\bchoose\b)/i;
@@ -155,16 +161,30 @@ export function classify(snapshot: string): Hit | null {
   const bottom = recent(snapshot);
   if (bottom === '') return null;
 
-  const after = afterLastRule(snapshot);
+  const after = afterLastRule(bottom);
   // A rule above the option rows keeps tool output (diffs, commands) out of
-  // the evidence. A full box has its bottom edge as the last rule, so fall
-  // back to the whole bottom of the pane.
+  // the evidence. Anchoring inside the live bottom matters: a transcript
+  // dialog further up, below some older markdown rule, would otherwise count
+  // as the current screen. A full box has its bottom edge as the last rule,
+  // so fall back to the whole bottom of the pane.
   const confirm = hasOption(after) ? after : bottom;
   const confirmFlat = flatten(confirm);
   const bottomFlat = flatten(bottom);
   const bottomLines = bottom.split('\n').map(clean);
+  const live = bottomLines.filter(line => line !== '');
+  const lastOption = live.map(line => OPTION.test(line)).lastIndexOf(true);
+  /**
+   * Is this evidence the last thing on the pane? Every surface answers the same
+   * question the same way: a prompt box below it means transcript, not screen,
+   * and only the status bar may follow it.
+   */
+  const anchored = (index: number) =>
+    index >= 0 &&
+    !live.slice(index + 1).some(line => PROMPT_AREA.test(line)) &&
+    live.length - 1 - index <= TAIL_LINES;
+  const atBottom = anchored(lastOption);
 
-  if (hasConfirmOptions(confirm.split('\n'))) {
+  if (atBottom && hasConfirmOptions(confirm.split('\n'))) {
     // The plan options are unique to ExitPlanMode; they also catch a localized
     // confirmTitle that did not land in PLAN_TITLES.
     const planish =
@@ -182,12 +202,16 @@ export function classify(snapshot: string): Hit | null {
   }
 
   // The site picker and the wait after the browser opens are the two faces of
-  // the sign-in gate. Its rows are unnumbered, so nothing above matches them.
-  const loginRows = bottomLines.filter(line => LOGIN_OPTION.test(line)).length;
-  if (loginRows >= 2 && LOGIN_TITLE.test(bottomFlat)) {
+  // the sign-in gate. Its rows are unnumbered, so nothing above matches them —
+  // but they still have to be the last thing on the pane: a reply that quotes
+  // the gate is not the gate.
+  const loginRows = live.filter(line => LOGIN_OPTION.test(line)).length;
+  const lastLogin = live.map(line => LOGIN_OPTION.test(line)).lastIndexOf(true);
+  if (loginRows >= 2 && anchored(lastLogin) && LOGIN_TITLE.test(bottomFlat)) {
     return { id: 'login', message: 'sign in' };
   }
-  if (LOGIN_WAITING.test(bottomFlat) && LOGIN_CANCEL.test(bottomFlat)) {
+  const lastWaiting = live.map(line => LOGIN_WAITING.test(line)).lastIndexOf(true);
+  if (anchored(lastWaiting) && LOGIN_CANCEL.test(bottomFlat)) {
     return { id: 'login', message: 'sign in' };
   }
 
@@ -200,5 +224,7 @@ export function classify(snapshot: string): Hit | null {
     (QUESTION_CANCEL.test(bottomFlat) || QUESTION_SPECIAL.test(bottomFlat)) &&
     (bottomLines.some(line => /[?？]\s*$/.test(line)) || QUESTION_SPECIAL.test(bottomFlat));
 
-  return asks && options >= 2 ? { id: 'question', message: 'answer the question' } : null;
+  return atBottom && asks && options >= 2
+    ? { id: 'question', message: 'answer the question' }
+    : null;
 }

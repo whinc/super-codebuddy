@@ -50,13 +50,43 @@ function load($: EngineInterface): Promise<Adapter> {
           },
         },
       });
-    })();
+    })().catch(err => {
+      // A failed build must not be cached: the next hook gets a fresh try.
+      loading = undefined;
+      throw err;
+    });
   }
   return loading;
 }
 
-function quiet(report: Promise<void>) {
-  report.catch(() => {});
+/**
+ * Observation never takes the event down with it. Reading the environment and
+ * `$.session.id()` can reject, and a throw here would skip `next(e)` — the
+ * session would start behaving differently because a report failed.
+ */
+async function watch(body: () => Promise<void>): Promise<void> {
+  try {
+    await body();
+  } catch {
+    // The pane misses a frame; the hook still passes the event through.
+  }
+}
+
+/** Builds the adapter, absorbing a failure instead of taking the event down. */
+async function attempt<T>(body: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await body();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Fires an adapter call whose facts are applied synchronously and whose pane
+ * read is not awaited: the event passes through without holding the turn.
+ */
+function detach(call: Promise<void>): void {
+  call.catch(() => {});
 }
 
 /**
@@ -69,6 +99,12 @@ function callOf(e: unknown): { tool?: string; toolUseId?: string } {
     tool: typeof ev?.tool_name === 'string' ? ev.tool_name : undefined,
     toolUseId: typeof ev?.tool_use_id === 'string' ? ev.tool_use_id : undefined,
   };
+}
+
+/** classic events name the subagent that raised them; the main turn has none. */
+function agentOf(e: unknown): string | undefined {
+  const agentId = (e as { agentId?: unknown } | undefined)?.agentId;
+  return typeof agentId === 'string' && agentId !== '' ? agentId : undefined;
 }
 
 /** classic.Stop carries the reply the turn ended on, sampled hook or not. */
@@ -87,16 +123,19 @@ export function register(on: On): void {
   };
 
   on('session.start', async ($, e, next) => {
-    const adapter = await use($);
-    if (adapter.enabled) quiet(adapter.sessionStart(await $.session.id()));
+    // One await, then the facts change synchronously: only the read is detached.
+    const [adapter, id] = await Promise.all([attempt(() => use($)), attempt(() => $.session.id())]);
+    if (adapter?.enabled) detach(adapter.sessionStart(id));
     return next(e);
   });
 
   // A person asked for work: the turn is under way from here, whether or not
   // the sampled turn.start event lands.
   on('classic.UserPromptSubmit', async ($, e, next) => {
-    const adapter = await use($);
-    if (adapter.enabled) quiet(adapter.submit());
+    await watch(async () => {
+      const adapter = await use($);
+      if (adapter.enabled) await adapter.submit();
+    });
     return next(e);
   });
 
@@ -104,9 +143,11 @@ export function register(on: On): void {
   // session.start, so every turn is a chance for the pane to learn the id; the
   // adapter only resends it when it changed.
   on('turn.start', async ($, e, next) => {
-    if (e.agentId) return next(e);
-    const adapter = await use($);
-    if (adapter.enabled) quiet(adapter.turnStart(await $.session.id()));
+    if (agentOf(e)) return next(e);
+    await watch(async () => {
+      const adapter = await use($);
+      if (adapter.enabled) await adapter.turnStart(await $.session.id());
+    });
     return next(e);
   });
 
@@ -114,22 +155,29 @@ export function register(on: On): void {
   // is already working, and a manual compaction outside one has no turn.complete
   // to bring the pane back to idle — Stop does.
   on('turn.complete', async ($, e, next) => {
-    const adapter = await use($);
-    if (adapter.enabled) quiet(adapter.turnComplete(e));
+    await watch(async () => {
+      const adapter = await use($);
+      if (adapter.enabled) await adapter.turnComplete(e);
+    });
     return next(e);
   });
 
   // Stop is the guaranteed turn end: it arrives even when turn.complete was
   // sampled away, so a block whose tool never reports back cannot strand the pane.
   on('classic.Stop', async ($, e, next) => {
-    const adapter = await use($);
-    if (adapter.enabled) quiet(adapter.stop(lastReplyOf(e)));
+    const adapter = await attempt(() => use($));
+    if (adapter?.enabled) {
+      const agent = agentOf(e);
+      // A subagent's turn end releases only what that subagent was waiting on;
+      // it never closes the main turn.
+      detach(adapter.stop(agent ? undefined : lastReplyOf(e), agent));
+    }
     return next(e);
   });
 
   on('classic.StopFailure', async ($, e, next) => {
-    const adapter = await use($);
-    if (adapter.enabled) quiet(adapter.stop());
+    const adapter = await attempt(() => use($));
+    if (adapter?.enabled) detach(adapter.stop(undefined, agentOf(e)));
     return next(e);
   });
 
@@ -138,23 +186,30 @@ export function register(on: On): void {
     // A $.tool.check query carries no tool_use_id; only real calls wait on a person.
     // Subagent calls are included: their prompt waits on the same person, and the
     // pane showing "busy" through that wait is what this mod exists to prevent.
-    if (e.tool_use_id) {
+    await watch(async () => {
+      if (!e.tool_use_id) return;
       const adapter = await use($);
-      if (adapter.enabled) quiet(adapter.check(verdict.decision, e.tool_use_id));
-    }
+      // The agent id rides along so a subagent's turn end can release this wait.
+      if (adapter.enabled) await adapter.check(verdict.decision, e.tool_use_id, agentOf(e));
+    });
     return verdict;
   });
 
   on('tool.call', async ($, e, next) => {
-    const adapter = await use($);
     // The question UI waits on the person for as long as it is open, so the
     // pane blocks before the tool runs, not after it answers. $.ui.ask from
     // another Mod is the same AskUserQuestion tool.call.
-    if (adapter.enabled && e.tool === 'AskUserQuestion') {
-      quiet(adapter.asking(e.tool, e.tool_use_id));
-    }
+    await watch(async () => {
+      const adapter = await use($);
+      if (adapter.enabled && e.tool === 'AskUserQuestion') {
+        await adapter.asking(e.tool, e.tool_use_id, agentOf(e));
+      }
+    });
     const result = await next(e);
-    if (adapter.enabled) quiet(adapter.toolDone(e.tool, e.tool_use_id));
+    await watch(async () => {
+      const adapter = await use($);
+      if (adapter.enabled) await adapter.toolDone(e.tool, e.tool_use_id, agentOf(e));
+    });
     return result;
   });
 
@@ -162,23 +217,29 @@ export function register(on: On): void {
   // notification to Mods. In a PTC session AskUserQuestion's tool.call only
   // arrives after the answer, so this is the report that covers the wait.
   on('classic.Notification', async ($, e, next) => {
-    const adapter = await use($);
-    if (adapter.enabled) quiet(adapter.prompted(e.message));
+    await watch(async () => {
+      const adapter = await use($);
+      if (adapter.enabled) await adapter.prompted(e.message, agentOf(e));
+    });
     return next(e);
   });
 
   // The same clear as tool.call, for the tool calls whose hook result is lost.
   on('classic.PostToolUse', async ($, e, next) => {
-    const adapter = await use($);
-    const { tool, toolUseId } = callOf(e);
-    if (adapter.enabled) quiet(adapter.toolDone(tool, toolUseId));
+    await watch(async () => {
+      const adapter = await use($);
+      const { tool, toolUseId } = callOf(e);
+      if (adapter.enabled) await adapter.toolDone(tool, toolUseId, agentOf(e));
+    });
     return next(e);
   });
 
   on('classic.PostToolUseFailure', async ($, e, next) => {
-    const adapter = await use($);
-    const { tool, toolUseId } = callOf(e);
-    if (adapter.enabled) quiet(adapter.toolDone(tool, toolUseId));
+    await watch(async () => {
+      const adapter = await use($);
+      const { tool, toolUseId } = callOf(e);
+      if (adapter.enabled) await adapter.toolDone(tool, toolUseId, agentOf(e));
+    });
     return next(e);
   });
 
@@ -186,15 +247,17 @@ export function register(on: On): void {
   // and the prompt this call was holding is over. Only this call's, though —
   // another prompt may still be waiting on the same person.
   on('classic.PermissionDenied', async ($, e, next) => {
-    const adapter = await use($);
-    const { tool, toolUseId } = callOf(e);
-    if (adapter.enabled) quiet(adapter.toolDone(tool, toolUseId));
+    await watch(async () => {
+      const adapter = await use($);
+      const { tool, toolUseId } = callOf(e);
+      if (adapter.enabled) await adapter.toolDone(tool, toolUseId, agentOf(e));
+    });
     return next(e);
   });
 
   on('session.end', async ($, e, next) => {
-    const adapter = await use($);
-    if (adapter.enabled) quiet(adapter.sessionEnd(e.reason));
+    const adapter = await attempt(() => use($));
+    if (adapter?.enabled) detach(adapter.sessionEnd(e.reason));
     return next(e);
   });
 }

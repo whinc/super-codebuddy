@@ -8,7 +8,7 @@
  * Contract: https://herdr.dev/tui/docs/add-herdr-support/
  */
 
-import { asksInReply, classify } from './detect.ts';
+import { asksInReply, classify, type Hit } from './detect.ts';
 
 export type HerdrState = 'idle' | 'working' | 'blocked';
 
@@ -83,11 +83,32 @@ export function createAdapter({ env, deps }: { env: HerdrEnv; deps: Deps }) {
   /**
    * Decisions a person still owes us, keyed by the tool call that waits
    * (`tool_use_id`) or, for a question or a notice that names no call, by the
-   * tool name. The value is what the pane shows under the block.
+   * tool name. The value is what the pane shows under the block, plus the
+   * subagent that asked when the event named one: a subagent's turn end must
+   * only release its own waits.
    */
-  const waiting = new Map<string, string>();
+  const waiting = new Map<string, { message: string; agent?: string }>();
   /** The last turn ended by asking in prose; the next prompt answers it. */
   let awaitingReply = false;
+  /**
+   * turn.start has been seen since the prompt that started this turn. A sampled
+   * turn.complete that arrives before it belongs to the previous turn and must
+   * not clear the busy fact the prompt just set.
+   */
+  let turnSeen = false;
+  /**
+   * turn.complete already reported this turn. Stop is then only a backup and
+   * must not judge the same reply again: a failed or aborted turn still
+   * carries a reply that can read like a question.
+   */
+  let closed = false;
+  /**
+   * What the last screen read found. A dialog on the pane is a fact like any
+   * other, so a turn.complete reporting idle must not erase it. The kind is
+   * kept because a sign-in gate outranks a prose question: it is what stops
+   * the engine, and no reply text describes it.
+   */
+  let screenHit: Hit | undefined;
 
   /**
    * The last report we asked herdr to accept. The message is part of it: a
@@ -101,10 +122,13 @@ export function createAdapter({ env, deps }: { env: HerdrEnv; deps: Deps }) {
   let screenBroken = false;
 
   function state(): Entry {
-    if (awaitingReply) return { state: 'blocked', message: 'answer the question' };
     // First wait in wins: a person facing several prompts is held by the
     // earliest one, and the rest are cleared as their tools settle.
-    for (const message of waiting.values()) return { state: 'blocked', message };
+    for (const wait of waiting.values()) return { state: 'blocked', message: wait.message };
+    // A sign-in gate stops the engine, so it outranks whatever the reply said.
+    if (screenHit?.id === 'login') return { state: 'blocked', message: screenHit.message };
+    if (awaitingReply) return { state: 'blocked', message: 'answer the question' };
+    if (screenHit) return { state: 'blocked', message: screenHit.message };
     return { state: busy ? 'working' : 'idle' };
   }
 
@@ -166,28 +190,44 @@ export function createAdapter({ env, deps }: { env: HerdrEnv; deps: Deps }) {
     if (asked && requested && same(requested, asked)) requested = null;
   }
 
-  /** Recomputes the state from the facts and reports it. */
+  /**
+   * Recomputes the state from the facts and reports it. The epoch is bumped by
+   * callers that change what a snapshot would show (a new turn, a prompt, a
+   * settle), never by a turn end: a read started at the turn end is the truest
+   * thing the pane has, and turn.complete must not discard it.
+   */
   function recompute(extra: Partial<Entry> = {}): Promise<void> {
-    epoch++;
     return report({ ...state(), ...extra });
   }
 
   /**
    * Reports idle after reading the live bottom buffer. A visible blocking UI
    * wins; a miss, a failed read, or an older Herdr without `detection` keeps
-   * the idle report. A one-shot override: the hit is not a persistent fact.
+   * the idle report. The hit is a fact, not a one-shot override: it stays
+   * until the next read, the next turn, or a hook-reported prompt replaces it.
    */
-  async function idle(entry: Entry): Promise<void> {
-    if (!enabled || screenBroken || !pane) return report(entry);
+  async function idle(extra: Entry = {}, recheck = false): Promise<void> {
+    if (!enabled || screenBroken || !pane) return report({ ...state(), ...extra });
     const mine = ++epoch;
     try {
       const hit = classify(await deps.readSnapshot());
-      if (mine !== epoch) return;
-      return report(hit ? { ...entry, state: 'blocked', message: hit.message } : entry);
+      if (mine !== epoch) {
+        // The facts moved while the read was in flight. At a turn end the pane
+        // may still hold a dialog no hook will announce, so look once more —
+        // unless a turn is running or a prompt is already known.
+        // A gate outranks a prose question, so a question does not stop the
+        // second look the turn end is allowed.
+        if (recheck && !busy && waiting.size === 0) return idle(extra);
+        return;
+      }
+      // The verdict outlives this report: it is what the pane shows until the
+      // next read, not a one-shot override.
+      screenHit = hit ?? undefined;
+      return report({ ...state(), ...extra });
     } catch {
       screenBroken = true;
       if (mine !== epoch) return;
-      return report(entry);
+      return report({ ...state(), ...extra });
     }
   }
 
@@ -196,12 +236,17 @@ export function createAdapter({ env, deps }: { env: HerdrEnv; deps: Deps }) {
 
     /** Called with `$.session.id()` as the session announces itself. */
     sessionStart(sessionId?: string) {
+      const valid = sessionId && SESSION_ID.test(sessionId) ? sessionId : undefined;
+      // A prompt submitted before the session announced itself already proved work,
+      // so a running turn keeps its facts: only an idle session starts clean.
+      if (busy) return report({ ...state(), sessionId: valid, force: !!valid });
       waiting.clear();
       awaitingReply = false;
-      const valid = sessionId && SESSION_ID.test(sessionId) ? sessionId : undefined;
-      // A prompt submitted before the session announced itself already proved work.
-      if (busy) return report({ state: 'working', sessionId: valid, force: !!valid });
-      return idle({ state: 'idle', sessionId: valid, force: !!valid });
+      closed = false;
+      turnSeen = false;
+      screenHit = undefined;
+      epoch++;
+      return idle({ sessionId: valid, force: !!valid });
     },
 
     /**
@@ -211,16 +256,24 @@ export function createAdapter({ env, deps }: { env: HerdrEnv; deps: Deps }) {
      */
     submit() {
       busy = true;
+      turnSeen = false;
       awaitingReply = false;
+      closed = false;
+      screenHit = undefined;
+      epoch++;
       return recompute();
     },
 
     turnStart(sessionId?: string, agentId?: string) {
       if (agentId) return Promise.resolve();
       busy = true;
+      turnSeen = true;
       // A prose question is spent once the next turn starts: the engine can
       // start one itself (a finished task, auto mode), with no prompt to clear it.
       awaitingReply = false;
+      closed = false;
+      screenHit = undefined;
+      epoch++;
       const changed = sessionId && SESSION_ID.test(sessionId) && sessionId !== lastSessionId;
       return recompute(changed ? { sessionId } : {});
     },
@@ -232,8 +285,17 @@ export function createAdapter({ env, deps }: { env: HerdrEnv; deps: Deps }) {
      */
     turnComplete(e: TurnEnd) {
       if (e.agentId) return Promise.resolve();
+      // turn.complete is the backup witness, so it only acts on a turn it can
+      // see: one that is running and whose turn.start has arrived. Anything else
+      // is a sample from an earlier turn, and acting on it would report the new
+      // turn idle while it runs or re-arm a turn the Stop already closed.
+      if (!busy || !turnSeen) return Promise.resolve();
       busy = false;
-      if (e.reason === 'answer' && asksInReply(e.answer)) awaitingReply = true;
+      closed = true;
+      turnSeen = false;
+      // The turn's own answer decides alone: a plain answer clears whatever the
+      // previous turn left behind.
+      awaitingReply = e.reason === 'answer' && asksInReply(e.answer);
       return recompute();
     },
 
@@ -249,24 +311,44 @@ export function createAdapter({ env, deps }: { env: HerdrEnv; deps: Deps }) {
      * pane once. Only dialogs count: the prose question above never comes
      * from here.
      */
-    stop(lastReply?: string) {
+    stop(lastReply?: string, agent?: string) {
+      // A subagent's turn end releases only the prompts that subagent asked;
+      // the main turn keeps running and keeps its own waits.
+      if (agent) {
+        let released = false;
+        for (const [key, wait] of waiting) {
+          if (wait.agent === agent) {
+            waiting.delete(key);
+            released = true;
+          }
+        }
+        if (!released) return Promise.resolve();
+        epoch++;
+        return recompute();
+      }
+      // Once turn.complete landed, its reason is the better judge: an aborted
+      // or failed turn still leaves a reply behind. Either way this Stop closes
+      // the turn, so the next Stop judges on its own.
+      const judge = !closed;
       busy = false;
       waiting.clear();
-      // A reply that ends by asking really is a question, and the next prompt
-      // clears it. A miss never clears a block turn.complete already set,
-      // which would put the pane back to idle with the question still there.
-      if (lastReply && asksInReply(lastReply)) awaitingReply = true;
-      if (awaitingReply) return recompute();
-      return idle({ state: 'idle' });
+      closed = false;
+      if (judge && lastReply && asksInReply(lastReply)) awaitingReply = true;
+      // Keep looking: a sign-in gate is the one block the reply cannot describe,
+      // and it must not be hidden behind the question the reply ended on.
+      return idle({}, true);
     },
 
     /**
      * The verdict of tool.check: an ask waits on a person. Keyed by the tool
      * call so an unrelated tool settling cannot clear it.
      */
-    check(decision: string, toolUseId: string) {
+    check(decision: string, toolUseId: string, agent?: string) {
       if (decision !== 'ask') return Promise.resolve();
-      waiting.set(toolUseId, 'waiting for permission');
+      waiting.set(toolUseId, { message: 'waiting for permission', agent });
+      // A hook-reported prompt is fresher than the last screen read.
+      screenHit = undefined;
+      epoch++;
       return recompute();
     },
 
@@ -275,8 +357,15 @@ export function createAdapter({ env, deps }: { env: HerdrEnv; deps: Deps }) {
      * said: it is a question, not a permission decision. $.ui.ask from another
      * Mod is the same tool.call, so this covers those questions too.
      */
-    asking(tool = 'AskUserQuestion', toolUseId?: string) {
-      waiting.set(toolUseId ?? `question:${tool}`, 'answer the question');
+    asking(tool = 'AskUserQuestion', toolUseId?: string, agent?: string) {
+      // The notice this question was announced by is now a real, attributable
+      // wait: keeping both would leave the notice stuck behind the answer. Only
+      // the same session's notice — another agent's question is still open.
+      const notice = waiting.get(`notice:${tool}`);
+      if (!notice || notice.agent === agent) waiting.delete(`notice:${tool}`);
+      waiting.set(toolUseId ?? `question:${tool}`, { message: 'answer the question', agent });
+      screenHit = undefined;
+      epoch++;
       return recompute();
     },
 
@@ -285,7 +374,7 @@ export function createAdapter({ env, deps }: { env: HerdrEnv; deps: Deps }) {
      * session this is the only pre-answer signal: AskUserQuestion's tool.call
      * comes after executeNested, so it cannot report the wait.
      */
-    prompted(message: string) {
+    prompted(message: string, agent?: string) {
       if (!message.startsWith(PERMISSION_PREFIX)) return Promise.resolve();
       const tool = message.slice(PERMISSION_PREFIX.length);
       const what =
@@ -294,21 +383,29 @@ export function createAdapter({ env, deps }: { env: HerdrEnv; deps: Deps }) {
           : tool === 'ExitPlanMode'
             ? 'approve the plan'
             : 'waiting for permission';
-      waiting.set(`notice:${tool}`, what);
+      waiting.set(`notice:${tool}`, { message: what, agent });
+      screenHit = undefined;
+      epoch++;
       return recompute();
     },
 
     /** Runs after a tool call settles, approved or not. */
-    toolDone(tool?: string, toolUseId?: string) {
+    toolDone(tool?: string, toolUseId?: string, agent?: string) {
       if (toolUseId) waiting.delete(toolUseId);
       if (tool) {
-        waiting.delete(tool);
-        waiting.delete(`notice:${tool}`);
-        waiting.delete(`question:${tool}`);
+        // Name-keyed entries are shared by every caller of that tool, so a
+        // settle only clears the prompts of its own session: the main turn has
+        // no agent id, so an unnamed settle matches only unnamed waits.
+        for (const key of [`notice:${tool}`, `question:${tool}`]) {
+          const wait = waiting.get(key);
+          if (!wait || wait.agent !== agent) continue;
+          waiting.delete(key);
+        }
       }
       // A settle that names nothing is a last resort: the turn end clears the
       // rest anyway.
       if (!tool && !toolUseId) waiting.clear();
+      epoch++;
       return recompute();
     },
 
@@ -318,8 +415,14 @@ export function createAdapter({ env, deps }: { env: HerdrEnv; deps: Deps }) {
       if (reason === 'clear' || reason === 'resume') {
         waiting.clear();
         awaitingReply = false;
-        return idle({ state: 'idle', force: true });
+        closed = false;
+        turnSeen = false;
+        screenHit = undefined;
+        epoch++;
+        return idle({ force: true });
       }
+      closed = false;
+      screenHit = undefined;
       epoch++;
       return report({ release: true });
     },
